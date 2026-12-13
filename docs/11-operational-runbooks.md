@@ -102,6 +102,12 @@ curl -X POST http://localhost:2785/api/sessions/{sessionId}/messages/send-text \
   -d '{"chatId": "628xxx@c.us", "text": "Test after restart"}'
 ```
 
+With `AUTO_START_SESSIONS=true`, an outer engine initialization deadline during
+boot retries the same saved pairing after 10, 20, 40, 80, 160 and then every
+300 seconds while it remains disconnected and claimable. Watch for
+`auto_start_backoff`. Stop the session to keep it offline. Authentication
+failures, manual starts and reconnect attempts do not use this boot retry.
+
 **Rollback:** Restore from backup if data corruption detected (see Runbook: Restore from Backup)
 
 ---

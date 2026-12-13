@@ -37,7 +37,11 @@ import {
 } from './session-engine-controls';
 import { decideReconnect, STABLE_READY_MS } from './reconnect-policy';
 import { ACK_RECONCILE_DELAY_MS } from './message-projector.service';
-import { SessionEngineLifecycle, type ReconnectState } from './session-engine-lifecycle.service';
+import {
+  EngineInitTimeoutError,
+  SessionEngineLifecycle,
+  type ReconnectState,
+} from './session-engine-lifecycle.service';
 import {
   ACCOUNT_REJECTED_REASON,
   AUTH_FAILURE_REASON,
@@ -3446,6 +3450,7 @@ describe('SessionService', () => {
         // runs inside initializeEngine before the mapped error is thrown — asserted below.
         expect(caught).toBeInstanceOf(HttpException);
         expect((caught as HttpException).getStatus()).toBe(HttpStatus.GATEWAY_TIMEOUT);
+        expect((caught as HttpException).cause).toBeInstanceOf(EngineInitTimeoutError);
         const body = (caught as HttpException).getResponse() as string;
         expect(body).toMatch(/timed out after 60000ms/i);
         // This deadline cannot tell an unreachable WhatsApp Web or session proxy from a stalled browser:
@@ -11422,6 +11427,70 @@ describe('SessionService', () => {
       await autoStartRun();
       expect(startSpy).toHaveBeenCalledTimes(2);
       expect(startSpy).toHaveBeenLastCalledWith('b');
+    });
+
+    describe('saved session boot deadlines', () => {
+      const saved = { id: 'saved', name: 'Saved', phone: '1234567' };
+      const timeout = new HttpException('engine deadline', 504, { cause: new EngineInitTimeoutError(60000) });
+      beforeEach(() => {
+        process.env.AUTO_START_SESSIONS = 'true';
+        (repository.find as jest.Mock).mockResolvedValue([saved]);
+        (repository.findOne as jest.Mock).mockResolvedValue(saved);
+      });
+
+      it('releases the slot, rechecks the original pairing and backs off until recovery', async () => {
+        const timers = jest.requireActual<typeof import('node:timers/promises')>('node:timers/promises');
+        const sleep = jest.spyOn(timers, 'setTimeout').mockResolvedValue(undefined);
+        heldSleep = { wake: () => undefined, spy: sleep };
+        const delays = [10000, 20000, 40000, 80000, 160000, 300000, 300000];
+        const start = jest.spyOn(service, 'start').mockResolvedValue(undefined as never);
+        for (let i = 0; i < delays.length; i++) start.mockRejectedValueOnce(timeout);
+        service.onApplicationBootstrap();
+        await autoStartRun();
+        expect(sleep.mock.calls.map(call => call[0])).toEqual(delays);
+        expect(start.mock.calls).toEqual(Array(delays.length + 1).fill(['saved']));
+        expect(repository.findOne).toHaveBeenCalledTimes(delays.length);
+        expect(repository.findOne).toHaveBeenCalledWith({
+          where: [
+            expect.objectContaining({
+              id: saved.id,
+              phone: saved.phone,
+              status: SessionStatus.DISCONNECTED,
+              desiredState: IsNull(),
+            }),
+          ],
+        });
+      });
+
+      it('drops a session no longer eligible after the wait', async () => {
+        const timers = jest.requireActual<typeof import('node:timers/promises')>('node:timers/promises');
+        const sleep = jest.spyOn(timers, 'setTimeout').mockResolvedValue(undefined);
+        heldSleep = { wake: () => undefined, spy: sleep };
+        (repository.findOne as jest.Mock).mockResolvedValue(null);
+        const start = jest.spyOn(service, 'start').mockRejectedValueOnce(timeout);
+        service.onApplicationBootstrap();
+        await autoStartRun();
+        expect(repository.findOne).toHaveBeenCalledTimes(1);
+        expect(start).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not retry a 504 from authentication', async () => {
+        const start = jest.spyOn(service, 'start').mockRejectedValueOnce(new GatewayTimeoutException('auth timeout'));
+        service.onApplicationBootstrap();
+        await autoStartRun();
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(repository.findOne).not.toHaveBeenCalled();
+      });
+
+      it('interrupts the sleep on shutdown', async () => {
+        const start = jest.spyOn(service, 'start').mockRejectedValueOnce(timeout);
+        service.onApplicationBootstrap();
+        await new Promise(resolve => setImmediate(resolve));
+        await service.onModuleDestroy();
+        await autoStartRun();
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(repository.findOne).not.toHaveBeenCalled();
+      });
     });
 
     it('keeps starting the remaining sessions when one fails', async () => {
