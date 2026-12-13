@@ -904,6 +904,8 @@ export class SessionEngineLifecycle {
             'stalled during startup (for example a container memory/resource limit). Retry the session; for ' +
             'chronically slow first boots, raise WWEBJS_AUTH_TIMEOUT_MS.',
           HttpStatus.GATEWAY_TIMEOUT,
+          // Only a current boot launch may be retried. Do not classify auth failures or stale deadlines by HTTP status.
+          isCurrentTimeout() && reconnectAttempt === undefined ? { cause: err } : undefined,
         );
       } else if (isAuthTimeoutRejection(err)) {
         // The engine's INTERNAL auth-timeout: whatsapp-web.js throws the primitive string 'auth timeout'

@@ -44,6 +44,7 @@ import { SessionErrorStore } from './session-error-store.service';
 import { SessionRestrictionStore } from './session-restriction-store.service';
 import { PresenceStore, type ChatPresence } from './presence-store.service';
 import {
+  EngineInitTimeoutError,
   SessionEngineLifecycle,
   resolveMaxConcurrentSessions,
   resolveReconnectConfig,
@@ -172,6 +173,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   /** The detached auto-start run; see onApplicationBootstrap. Awaited by onModuleDestroy. */
+  private readonly autoStartAbort = new AbortController();
   private autoStartRun: Promise<void> = Promise.resolve();
   /** Set at the top of onModuleDestroy so the detached run stops launching further sessions. */
   private shuttingDown = false;
@@ -338,6 +340,30 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       count: sessions.length,
     });
 
+    let candidates = sessions;
+    let delay = 0;
+    while (!this.stopping) {
+      const timedOut: Session[] = [];
+      await this.autoStartRound(candidates, timedOut, delay !== 0);
+      if (!timedOut.length || this.stopping) return;
+      // No claim or capacity reservation is held while we wait. Finish the entire
+      // round first, so one offline account never delays another account's first try.
+      delay = delay ? Math.min(delay * 2, 300_000) : 10_000;
+      this.logger.warn(`Retrying ${timedOut.length} timed-out boot launch(es) in ${delay}ms`, {
+        action: 'auto_start_backoff',
+        delay,
+      });
+      try {
+        await setTimeout(delay, undefined, { signal: this.autoStartAbort.signal });
+      } catch (error) {
+        if (this.stopping) return;
+        throw error;
+      }
+      candidates = timedOut;
+    }
+  }
+
+  private async autoStartRound(sessions: Session[], timedOut: Session[], retry: boolean): Promise<void> {
     for (let i = 0; i < sessions.length; i++) {
       // A shutdown landing mid-run must not launch anything further: onModuleDestroy tears down what
       // exists, and a browser launched after that point is never destroyed.
@@ -358,6 +384,23 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       }
       const session = sessions[i];
       try {
+        if (retry) {
+          // Re-read just before each launch, not once per batch. Skip a peer's claim,
+          // unlink, changed pairing, stop, deletion or a session that already recovered.
+          const phone = session.phone;
+          if (!phone || this.isActive(session.id)) continue;
+          const claimable = this.ownership?.claimableWhere() ?? [{}];
+          const eligible = await this.sessionRepository.findOne({
+            where: claimable.map(clause => ({
+              ...clause,
+              id: session.id,
+              phone,
+              status: SessionStatus.DISCONNECTED,
+              desiredState: IsNull(),
+            })),
+          });
+          if (!eligible || this.stopping) continue;
+        }
         await this.start(session.id);
         // A launch shutdown tore down mid-init is refused with ServerShuttingDownException (caught
         // below). One already past the engine's post-init checks resolves, but shutdown can still
@@ -389,6 +432,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           });
           // Nothing later in the run would start either, and shutdown waits on this loop.
           return;
+        } else if (error instanceof HttpException && error.cause instanceof EngineInitTimeoutError) {
+          timedOut.push(session);
         } else {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           this.logger.error(`Auto-start failed for session: ${session.name}`, errorMessage, {
@@ -409,6 +454,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // Stop the watchdog FIRST (before any teardown below can hang): no new probe/disconnect handling
     // may start mid-shutdown. stop() is idempotent, so a second onModuleDestroy call stays safe.
     this.shuttingDown = true;
+    this.autoStartAbort.abort();
     this.watchdog.stop();
     this.ownership?.stopHeartbeat();
     // Reconnect timers + engine teardown belong to the lifecycle owner. Run before waiting on the
